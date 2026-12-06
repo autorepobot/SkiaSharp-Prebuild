@@ -133,10 +133,10 @@ jobs:
             [[ "$PORTS_REV" =~ ^[0-9a-f]{40}$ ]]
             echo "ports_rev=$PORTS_REV" >> "$GITHUB_OUTPUT"
             MATRIX_JSON=$(jq -c '.include += [
-              {"arch":"x64","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"amd64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/x64"},
-              {"arch":"arm64","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"aarch64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/arm64"},
-              {"arch":"riscv64","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"riscv64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/riscv64"},
-              {"arch":"ppc64le","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"powerpc64le","libs":"libSkiaSharp","out_dir":"output/native/freebsd/ppc64le"}
+              {"arch":"x64","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"amd64","libs":"libSkiaSharp libHarfBuzzSharp","out_dir":"output/native/freebsd/x64"},
+              {"arch":"arm64","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"aarch64","libs":"libSkiaSharp libHarfBuzzSharp","out_dir":"output/native/freebsd/arm64"},
+              {"arch":"riscv64","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"riscv64","libs":"libSkiaSharp libHarfBuzzSharp","out_dir":"output/native/freebsd/riscv64"},
+              {"arch":"ppc64le","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"powerpc64le","libs":"libSkiaSharp libHarfBuzzSharp","out_dir":"output/native/freebsd/ppc64le"}
             ]' <<< "$MATRIX_JSON")
           elif [[ "$MAJOR" == "3" ]]; then
             echo "::warning::FreeBSD is only enabled for v3.119.4; Linux builds are unchanged."
@@ -238,6 +238,73 @@ jobs:
             "${IMAGE_TAG}" \
             /bin/bash /work/cmd.sh
 
+      - name: Prepare FreeBSD HarfBuzzSharp build
+        if: matrix.variant == 'freebsd'
+        shell: bash
+        env:
+          SKIA_SOURCE_TAG: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p freebsd-harfbuzz
+          base="https://raw.githubusercontent.com/mono/SkiaSharp/$SKIA_SOURCE_TAG"
+          curl -fsSL "$base/scripts/VERSIONS.txt" -o freebsd-harfbuzz/VERSIONS.txt
+          curl -fsSL "$base/native/linux/libHarfBuzzSharp/libHarfBuzzSharp.map" -o freebsd-harfbuzz/libHarfBuzzSharp.map
+          cat > build-freebsd-harfbuzz.sh <<'BSD_SCRIPT'
+          set -eu
+          export LC_ALL=C
+          src=$1
+          skia_args=$2
+          out=$3
+          metadata=$4
+          version=$(awk '$1 == "harfbuzz" && $2 == "release" {print $3}' "$metadata/VERSIONS.txt")
+          soname=$(awk '$1 == "HarfBuzz" && $2 == "soname" {print $3}' "$metadata/VERSIONS.txt")
+          package=$(awk '$1 == "HarfBuzzSharp.NativeAssets.Linux" && $2 == "nuget" {print $3}' "$metadata/VERSIONS.txt")
+          test -n "$version" && test -n "$soname" && test -n "$package"
+          cd "$src"
+          hb_commit=$(python3 - <<'PY_EOF'
+          import pathlib, re
+          deps = pathlib.Path('DEPS').read_text()
+          match = re.search(r'harfbuzz\.git@([0-9a-f]{40})', deps)
+          assert match, 'Missing HarfBuzz revision in Skia DEPS'
+          print(match.group(1))
+          PY_EOF
+          )
+          hb=third_party/externals/harfbuzz
+          mkdir -p "$hb"
+          git init -q "$hb"
+          git -C "$hb" remote add origin https://github.com/harfbuzz/harfbuzz.git
+          git -C "$hb" fetch --depth=1 origin "$hb_commit"
+          git -C "$hb" checkout --detach FETCH_HEAD
+          test "$(git -C "$hb" rev-parse HEAD)" = "$hb_commit"
+          test -f "$hb/src/harfbuzz-subset.cc"
+          test -f "$hb/COPYING"
+          args=$(python3 - "$skia_args" "$metadata/libHarfBuzzSharp.map" "$soname" <<'PY_EOF'
+          import pathlib, re, sys
+          args = pathlib.Path(sys.argv[1]).read_text()
+          for name in ('extra_cflags', 'extra_ldflags', 'extra_asmflags'):
+              args = re.sub(r'\b' + name + r'\s*=\s*\[[^\]]*\]', '', args)
+          for name in ('linux_soname_version', 'visibility_hidden'):
+              args = re.sub(r'\b' + name + r'\s*=\s*(?:"[^"]*"|true|false)', '', args)
+          print(args)
+          print('visibility_hidden=false')
+          print('extra_asmflags=[]')
+          print('extra_cflags=[]')
+          print(f'extra_ldflags=["-Wl,--version-script={sys.argv[2]}"]')
+          print(f'linux_soname_version="{sys.argv[3]}"')
+          PY_EOF
+          )
+          gn gen out-harfbuzz --args="$args"
+          ninja -C out-harfbuzz -j 2 HarfBuzzSharp
+          cp -L "out-harfbuzz/libHarfBuzzSharp.so.$soname" "$out/libHarfBuzzSharp.so"
+          cp "$hb/COPYING" "$out/HarfBuzz-COPYING"
+          readelf -h "$out/libHarfBuzzSharp.so" > "$out/harfbuzz-elf.txt"
+          readelf -Ws "$out/libHarfBuzzSharp.so" > "$out/harfbuzz-symbols.txt"
+          for sym in hb_version hb_version_string hb_buffer_create hb_buffer_destroy hb_shape hb_subset_or_fail; do
+            grep -E "[[:space:]]$sym(@[^[:space:]]*)?$" "$out/harfbuzz-symbols.txt" | grep -Ev '[[:space:]]UND[[:space:]]' >/dev/null
+          done
+          printf 'harfbuzz=%s\ncommit=%s\nsoname=%s\npackage=%s\n' "$version" "$hb_commit" "$soname" "$package" > "$out/harfbuzz-provenance.txt"
+          BSD_SCRIPT
+
       - name: Generate native FreeBSD Ports build script
         if: matrix.variant == 'freebsd' && matrix.arch == 'x64'
         shell: bash
@@ -247,6 +314,7 @@ jobs:
           set -eu
           export LC_ALL=C
           export BATCH=yes
+          helper_dir=$(pwd)
           rid_arch=$1
           expected_arch=$2
           ports_rev=$3
@@ -336,6 +404,35 @@ jobs:
           C_EOF
           cc -O2 "$work/smoke.c" -o "$work/smoke"
           "$work/smoke" "$out/libSkiaSharp.so"
+          phase=harfbuzz
+          sh "$helper_dir/build-freebsd-harfbuzz.sh" "$src" "$src/out/args.gn" "$out" "$helper_dir/freebsd-harfbuzz"
+          grep -Eq 'Class:.*ELF64' "$out/harfbuzz-elf.txt"
+          grep -Eq 'Data:.*little endian' "$out/harfbuzz-elf.txt"
+          grep -Ei 'Machine:.*(X86-64|AMD64|x86_64)' "$out/harfbuzz-elf.txt"
+          ldd "$out/libHarfBuzzSharp.so" > "$out/harfbuzz-ldd.txt"
+          if grep -Ei 'not found|libc\.so\.6|GLIBC_' "$out/harfbuzz-ldd.txt"; then exit 1; fi
+          cat > "$work/hb-smoke.c" <<'C_EOF'
+          #include <dlfcn.h>
+          #include <stdio.h>
+          #include <string.h>
+          int main(int argc, char **argv) {
+            if (argc != 3) return 1;
+            void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+            if (!h) { fprintf(stderr, "%s\n", dlerror()); return 2; }
+            const char *(*version)(void) = (const char *(*)(void))dlsym(h, "hb_version_string");
+            if (!version || strcmp(version(), argv[2]) != 0) return 3;
+            void *(*create)(void) = (void *(*)(void))dlsym(h, "hb_buffer_create");
+            void (*destroy)(void *) = (void (*)(void *))dlsym(h, "hb_buffer_destroy");
+            if (!create || !destroy || !dlsym(h, "hb_shape")) return 4;
+            void *buffer = create();
+            if (!buffer) return 5;
+            destroy(buffer);
+            dlclose(h);
+            return 0;
+          }
+          C_EOF
+          cc -O2 "$work/hb-smoke.c" -o "$work/hb-smoke"
+          "$work/hb-smoke" "$out/libHarfBuzzSharp.so" "$(awk -F= '$1 == "harfbuzz" {print $2}' "$out/harfbuzz-provenance.txt")"
           printf 'ports=%s\nskia=%s\nfreebsd=%s\narch=%s\n' \
             "$ports_rev" "$skia_commit" "$(freebsd-version -u)" "$expected_arch" > "$out/provenance.txt"
           chmod a+r "$out/"*
@@ -351,6 +448,7 @@ jobs:
           cat > build-freebsd-cross.sh <<'BSD_SCRIPT'
           set -eu
           export LC_ALL=C BATCH=yes
+          helper_dir=$(pwd)
           rid_arch=$1
           ports_rev=$2
           skia_commit=$3
@@ -596,7 +694,10 @@ jobs:
           for sym in sk_version_get_milestone sk_version_get_increment sk_bitmap_new sk_paint_new; do
             grep -E "[[:space:]]$sym(@[^[:space:]]*)?$" "$work/symbols" | grep -Ev '[[:space:]]UND[[:space:]]' >/dev/null
           done
-          python3 - "$sysroot" "$out/libSkiaSharp.so" "$elf_machine" > "$out/ldd.txt" <<'PY_EOF'
+          phase=harfbuzz
+          sh "$helper_dir/build-freebsd-harfbuzz.sh" "$skia" "$skia/out-cross/args.gn" "$out" "$helper_dir/freebsd-harfbuzz"
+          phase=verify-dependencies
+          cat > "$work/verify-elf.py" <<'PY_EOF'
           import pathlib, re, struct, subprocess, sys
           root, library = map(pathlib.Path, sys.argv[1:3])
           machine = int(sys.argv[3])
@@ -634,7 +735,9 @@ jobs:
           check(library)
           assert any(p.name == 'libc.so.7' for p in seen), 'FreeBSD libc not found in dependency closure'
           PY_EOF
-          cat "$out/ldd.txt"
+          python3 "$work/verify-elf.py" "$sysroot" "$out/libSkiaSharp.so" "$elf_machine" > "$out/ldd.txt"
+          python3 "$work/verify-elf.py" "$sysroot" "$out/libHarfBuzzSharp.so" "$elf_machine" > "$out/harfbuzz-ldd.txt"
+          cat "$out/ldd.txt" "$out/harfbuzz-ldd.txt"
           printf 'ports=%s\nskia=%s\nfreebsd=15.1-RELEASE\narch=%s\nbuild=cross\n' \
             "$ports_rev" "$skia_commit" "$target_arch" > "$out/provenance.txt"
           chmod a+r "$out/"*
@@ -659,7 +762,7 @@ jobs:
           copyback: true
           envs: BSD_RID_ARCH BSD_EXPECTED_ARCH BSD_PORTS_REV BSD_OUT_DIR FREEBSD_SKIA_COMMIT
           prepare: |
-            pkg install -y git
+            pkg install -y git gn ninja python3
             if [ "${{ matrix.arch }}" != x64 ]; then
               pkg install -y gn ninja cmake meson pkgconf gperf python3 binutils
             fi
@@ -896,7 +999,7 @@ jobs:
           arm64, riscv64 and ppc64le are cross-compiled in FreeBSD amd64; their ldd.txt
           files are static sysroot dependency checks, not target runtime tests.
           Your .NET SDK/runtime must support the target RID. A custom RID graph may
-          be required for freebsd-riscv64. This package does not include HarfBuzzSharp.
+          be required for freebsd-riscv64. HarfBuzzSharp is provided in a separate package.
           EOF
           cat > "$work/FreeBSD.csproj" <<'EOF'
           <Project Sdk="Microsoft.NET.Sdk">
@@ -955,6 +1058,89 @@ jobs:
               assert nuspec.find('.//{*}version').text == '3.119.4'
               assert 'LICENSE' in z.namelist() and 'README.md' in z.namelist()
           print('Verified FreeBSD nupkg: all four native RIDs and matching artifacts')
+          PY_EOF
+
+      - name: Pack and verify HarfBuzzSharp.NativeAssets.FreeBSD
+        if: inputs.version == 'v3.119.4'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE/output/native/freebsd"
+          release="$GITHUB_WORKSPACE/output/ppc64le-release"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          versions="$GITHUB_WORKSPACE/scripts/VERSIONS.txt"
+          version=$(awk '$1 == "harfbuzz" && $2 == "release" {print $3}' "$versions")
+          soname=$(awk '$1 == "HarfBuzz" && $2 == "soname" {print $3}' "$versions")
+          package=$(awk '$1 == "HarfBuzzSharp.NativeAssets.Linux" && $2 == "nuget" {print $3}' "$versions")
+          test -n "$version" && test -n "$soname" && test -n "$package"
+          for arch in x64 arm64 riscv64 ppc64le; do
+            test -s "$root/$arch/libHarfBuzzSharp.so"
+            grep -Fx "harfbuzz=$version" "$root/$arch/harfbuzz-provenance.txt"
+            grep -Fx "soname=$soname" "$root/$arch/harfbuzz-provenance.txt"
+            grep -Fx "package=$package" "$root/$arch/harfbuzz-provenance.txt"
+            cmp "$root/x64/harfbuzz-provenance.txt" "$root/$arch/harfbuzz-provenance.txt"
+            cmp "$root/x64/HarfBuzz-COPYING" "$root/$arch/HarfBuzz-COPYING"
+          done
+          cp "$root/x64/HarfBuzz-COPYING" "$work/LICENSE"
+          cat > "$work/README.md" <<'EOF'
+          HarfBuzzSharp.NativeAssets.FreeBSD
+
+          Unofficial FreeBSD 15 HarfBuzzSharp native assets built using the upstream
+          SkiaSharp GN HarfBuzzSharp target and the pinned HarfBuzz source revision.
+          x64 is native; arm64, riscv64 and ppc64le are cross-compiled on amd64.
+          Cross-build dependency logs are static checks, not target runtime tests.
+          A matching managed HarfBuzzSharp package and a supported .NET RID are required.
+          EOF
+          python3 - "$work/FreeBSD.csproj" <<'PY_EOF'
+          import sys
+          from xml.etree import ElementTree as ET
+          project = ET.Element('Project', Sdk='Microsoft.NET.Sdk')
+          props = ET.SubElement(project, 'PropertyGroup')
+          for key, value in {
+              'TargetFramework': 'net8.0',
+              'PackageId': 'HarfBuzzSharp.NativeAssets.FreeBSD',
+              'Authors': 'Community FreeBSD build',
+              'Description': 'Unofficial native HarfBuzzSharp assets for FreeBSD 15.',
+              'PackageProjectUrl': 'https://github.com/mono/SkiaSharp',
+              'PackageLicenseFile': 'LICENSE',
+              'PackageReadmeFile': 'README.md',
+              'IncludeBuildOutput': 'false',
+              'SuppressDependenciesWhenPacking': 'true',
+              'EnableDefaultItems': 'false',
+          }.items():
+              ET.SubElement(props, key).text = value
+          items = ET.SubElement(project, 'ItemGroup')
+          for arch in ('x64', 'arm64', 'riscv64', 'ppc64le'):
+              ET.SubElement(items, 'None', Include=f'$(NativeRoot)/{arch}/libHarfBuzzSharp.so', Pack='true', PackagePath=f'runtimes/freebsd-{arch}/native/')
+              for name in ('harfbuzz-elf.txt', 'harfbuzz-ldd.txt', 'harfbuzz-provenance.txt'):
+                  ET.SubElement(items, 'None', Include=f'$(NativeRoot)/{arch}/{name}', Pack='true', PackagePath=f'build-info/freebsd-{arch}/{name}')
+          ET.SubElement(items, 'None', Include='LICENSE;README.md', Pack='true', PackagePath='/')
+          ET.indent(project)
+          ET.ElementTree(project).write(sys.argv[1], encoding='utf-8', xml_declaration=True)
+          PY_EOF
+          cd "$work"
+          dotnet pack FreeBSD.csproj -c Release -o "$release" \
+            -p:NativeRoot="$root" -p:PackageVersion="$package"
+          pkg="$release/HarfBuzzSharp.NativeAssets.FreeBSD.$package.nupkg"
+          test -s "$pkg"
+          python3 - "$pkg" "$root" "$package" <<'PY_EOF'
+          import hashlib, pathlib, sys, zipfile
+          from xml.etree import ElementTree as ET
+          pkg, root, version = sys.argv[1], pathlib.Path(sys.argv[2]), sys.argv[3]
+          with zipfile.ZipFile(pkg) as z:
+              assert z.testzip() is None
+              expected = {f'runtimes/freebsd-{a}/native/libHarfBuzzSharp.so': a for a in ('x64', 'arm64', 'riscv64', 'ppc64le')}
+              assert {n for n in z.namelist() if n.startswith('runtimes/') and not n.endswith('/')} == set(expected)
+              for name, arch in expected.items():
+                  assert hashlib.sha256(z.read(name)).digest() == hashlib.sha256((root / arch / 'libHarfBuzzSharp.so').read_bytes()).digest()
+                  for f in ('harfbuzz-elf.txt', 'harfbuzz-ldd.txt', 'harfbuzz-provenance.txt'):
+                      assert f'build-info/freebsd-{arch}/{f}' in z.namelist()
+              nuspec = ET.fromstring(z.read(next(n for n in z.namelist() if n.endswith('.nuspec'))))
+              assert nuspec.find('.//{*}id').text == 'HarfBuzzSharp.NativeAssets.FreeBSD'
+              assert nuspec.find('.//{*}version').text == version
+              assert 'LICENSE' in z.namelist() and 'README.md' in z.namelist()
+          print('Verified HarfBuzzSharp FreeBSD nupkg: all four RIDs')
           PY_EOF
 
       - name: Generate SHA256 checksums
