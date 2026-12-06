@@ -8,10 +8,6 @@ on:
         required: true
         type: string
         default: "v4.151.1"
-      allow_untested_ppc64le:
-        description: "Publish FreeBSD packages with ppc64le static checks only"
-        type: boolean
-        default: false
 
 permissions:
   contents: write
@@ -622,6 +618,9 @@ jobs:
           if [ "$rid_arch" = x64 ]; then build_mode=native; fi
           printf 'ports=%s\nskia=%s\nfreebsd=15.1-RELEASE\narch=%s\nbuild=%s\n' \
             "$ports_rev" "$skia_commit" "$target_arch" "$build_mode" > "$out/provenance.txt"
+          if [ "$rid_arch" = ppc64le ]; then
+            tar -C "$sysroot" -czf "$out/test-runtime-deps.tar.gz" usr/local/lib
+          fi
           chmod a+r "$out/"*
           phase=complete
           printf 'FreeBSD %s cross-build completed successfully\n' "$rid_arch"
@@ -696,9 +695,9 @@ jobs:
 
   runtime-test:
     needs: [prepare, build]
-    if: inputs.version == 'v3.119.4'
+    if: needs.prepare.outputs.ports_rev != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -713,7 +712,7 @@ jobs:
             vm_arch: riscv64
             bsd_arch: riscv64
           - arch: ppc64le
-            vm_arch: none
+            vm_arch: powerpc64le
             bsd_arch: powerpc64le
     steps:
       - name: Download compiled FreeBSD libraries
@@ -730,7 +729,6 @@ jobs:
           (cd native && sha256sum libSkiaSharp.so libHarfBuzzSharp.so) > test-report/SHA256SUMS.txt
 
       - name: Generate target runtime test
-        if: matrix.arch != 'ppc64le'
         shell: bash
         run: |
           cat > runtime-test.c <<'C_EOF'
@@ -851,6 +849,9 @@ jobs:
             test "$(uname -s)" = FreeBSD
             test "$(uname -p)" = "$EXPECTED_ARCH"
             freebsd-version -u
+            while read -r sum name; do
+              test "$(sha256 -q "native/$name")" = "$sum"
+            done < test-report/SHA256SUMS.txt
             for library in libSkiaSharp.so libHarfBuzzSharp.so; do
               ldd "native/$library" > "test-report/$library.ldd.txt"
               cat "test-report/$library.ldd.txt"
@@ -872,35 +873,150 @@ jobs:
             printf 'status=runtime-passed\narchitecture=%s\nfreebsd=%s\n' "$EXPECTED_ARCH" "$(freebsd-version -u)" > test-report/runtime-test.txt
             cat test-report/runtime-output.txt >> test-report/runtime-test.txt
 
-      - name: Verify ppc64le artifacts after build
+      - name: Prepare powerpc64le runtime test input
         if: matrix.arch == 'ppc64le'
         shell: bash
         run: |
           set -euo pipefail
-          python3 - <<'PY_EOF'
-          import pathlib, struct, subprocess
-          for name, symbols in {
-              'libSkiaSharp.so': ['sk_version_get_milestone', 'sk_bitmap_new', 'sk_canvas_draw_rect'],
-              'libHarfBuzzSharp.so': ['hb_version_string', 'hb_shape', 'hb_buffer_create'],
-          }.items():
-              path = pathlib.Path('native') / name
-              with path.open('rb') as f:
-                  h = f.read(64)
-              assert h[:6] == b'\x7fELF\x02\x01', path
-              assert struct.unpack_from('<H', h, 18)[0] == 21, path
-              assert struct.unpack_from('<I', h, 48)[0] & 3 == 2, path
-              versions = subprocess.check_output(['readelf', '-V', str(path)], text=True)
-              assert 'GLIBC_' not in versions, path
-              exported = subprocess.check_output(['nm', '-D', '--defined-only', str(path)], text=True)
-              names = {line.split()[-1].split('@')[0] for line in exported.splitlines() if line.split()}
-              assert set(symbols) <= names, path
+          sudo apt-get update
+          sudo apt-get install -y qemu-system-ppc fonts-dejavu-core
+          cp /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf .
+          test -s native/test-runtime-deps.tar.gz
+
+      - name: Create bootable FreeBSD powerpc64le runtime test ISO
+        if: matrix.arch == 'ppc64le'
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '15.1'
+          arch: x86_64
+          mem: 3072
+          cpu: 2
+          sync: rsync
+          copyback: true
+          prepare: |
+            pkg install -y python3
+          run: |
+            set -eu
+            export LC_ALL=C
+            workspace=$(pwd)
+            work=$(mktemp -d /var/tmp/skia-runtime.XXXXXXXX)
+            root="$work/root"
+            mkdir -p "$root"
+            url=https://download.freebsd.org/releases/powerpc/powerpc64le/15.1-RELEASE
+            fetch -o "$work/MANIFEST" "$url/MANIFEST"
+            for dist in base.txz kernel.txz; do
+              fetch -o "$work/$dist" "$url/$dist"
+              checksum=$(awk -v name="$dist" '$1 == name {print $2}' "$work/MANIFEST")
+              test "${#checksum}" -eq 64
+              test "$(sha256 -q "$work/$dist")" = "$checksum"
+              tar --no-fflags -xf "$work/$dist" -C "$root"
+              rm "$work/$dist"
+            done
+            tar --no-fflags -xzf "$workspace/native/test-runtime-deps.tar.gz" -C "$root"
+            mkdir -p "$root/runtime-test" "$root/ppc/chrp"
+            cp "$workspace/native/libSkiaSharp.so" "$workspace/native/libHarfBuzzSharp.so" "$root/runtime-test/"
+            cp "$workspace/VERSIONS.txt" "$workspace/DejaVuSans.ttf" "$workspace/test-report/SHA256SUMS.txt" "$root/runtime-test/"
+            python3 - "$root" <<'PY_EOF'
+            import os, pathlib, sys
+            root = pathlib.Path(sys.argv[1])
+            for base in (root / 'lib', root / 'usr/lib', root / 'usr/include'):
+                for p in base.rglob('*'):
+                    if p.is_symlink():
+                        link = os.readlink(p)
+                        if link.startswith('/'):
+                            p.unlink()
+                            p.symlink_to(os.path.relpath(root / link.lstrip('/'), p.parent))
+            PY_EOF
+            clang --target=powerpc64le-unknown-freebsd15.1 --sysroot="$root" -std=c11 -O2 -Wall -Wextra -Werror "$workspace/runtime-test.c" -o "$root/runtime-test/smoke"
+            readelf -h "$root/runtime-test/smoke"
+            cp "$root/boot/loader" "$root/ppc/chrp/loader"
+            cat > "$root/ppc/bootinfo.txt" <<'EOF'
+            <chrp-boot>
+            <description>FreeBSD runtime test</description>
+            <os-name>FreeBSD</os-name>
+            <boot-script>boot &device;:,\ppc\chrp\loader</boot-script>
+            </chrp-boot>
+            EOF
+            cat > "$root/boot/loader.conf" <<'EOF'
+            autoboot_delay="-1"
+            beastie_disable="YES"
+            vfs.root.mountfrom="cd9660:/dev/iso9660/SKIATEST"
+            EOF
+            printf '/dev/iso9660/SKIATEST / cd9660 ro 0 0\n' > "$root/etc/fstab"
+            cat > "$root/etc/rc" <<'EOF'
+            set -eu
+            export PATH=/sbin:/bin:/usr/sbin:/usr/bin LC_ALL=C
+            export LD_LIBRARY_PATH=/usr/local/lib
+            trap 'status=$?; if [ "$status" -ne 0 ]; then echo SKIASHARP_RUNTIME_FAIL; fi' EXIT
+            test "$(uname -s)" = FreeBSD
+            test "$(uname -p)" = powerpc64le
+            printf 'architecture=%s\nfreebsd=%s\n' "$(uname -p)" "$(freebsd-version -u)"
+            cd /runtime-test
+            while read -r sum name; do
+              test "$(sha256 -q "$name")" = "$sum"
+              printf '%s  %s\n' "$sum" "$name"
+            done < SHA256SUMS.txt
+            for library in libSkiaSharp.so libHarfBuzzSharp.so; do
+              result=$(ldd "./$library")
+              printf '%s\n' "$result"
+              if printf '%s\n' "$result" | grep -Ei 'not found|libc\.so\.6|GLIBC_'; then exit 1; fi
+            done
+            hb=$(awk '$1 == "harfbuzz" && $2 == "release" {print $3}' VERSIONS.txt)
+            milestone=$(awk '$1 == "libSkiaSharp" && $2 == "milestone" {print $3}' VERSIONS.txt)
+            increment=$(awk '$1 == "libSkiaSharp" && $2 == "increment" {print $3}' VERSIONS.txt)
+            test -n "$hb" && test -n "$milestone" && test -n "$increment"
+            ./smoke /runtime-test/libSkiaSharp.so /runtime-test/libHarfBuzzSharp.so "$hb" "$milestone" "$increment" /runtime-test/DejaVuSans.ttf
+            echo SKIASHARP_RUNTIME_PASS
+            EOF
+            chmod 755 "$root/etc/rc"
+            makefs -D -N "$root/etc" -t cd9660 -o rockridge -o label=SKIATEST -o chrp-boot "$work/runtime.iso" "$root"
+            xz -1 -T2 -c "$work/runtime.iso" > "$workspace/ppc64le-runtime.iso.xz"
+
+      - name: Execute tests in powerpc64le FreeBSD QEMU VM
+        if: matrix.arch == 'ppc64le'
+        shell: bash
+        run: |
+          set -euo pipefail
+          xz -d ppc64le-runtime.iso.xz
+          timeout --kill-after=30s 25m python3 - <<'PY_EOF'
+          import pathlib, subprocess, sys
+          report = pathlib.Path('test-report')
+          command = ['qemu-system-ppc64', '-machine', 'pseries,accel=tcg', '-cpu', 'power9', '-smp', '1', '-m', '2048', '-nographic', '-monitor', 'none', '-nic', 'none', '-vga', 'none', '-no-reboot', '-cdrom', 'ppc64le-runtime.iso', '-boot', 'd']
+          proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', bufsize=1)
+          passed = False
+          try:
+              with (report / 'runtime-output.txt').open('w') as log:
+                  for line in proc.stdout:
+                      print(line, end='', flush=True)
+                      log.write(line)
+                      log.flush()
+                      if line.strip() == 'SKIASHARP_RUNTIME_PASS':
+                          passed = True
+                          break
+                      if line.strip() == 'SKIASHARP_RUNTIME_FAIL':
+                          break
+          finally:
+              if proc.poll() is None:
+                  proc.terminate()
+                  try:
+                      proc.wait(timeout=15)
+                  except subprocess.TimeoutExpired:
+                      proc.kill()
+                      proc.wait()
+          output = (report / 'runtime-output.txt').read_text()
+          if not passed:
+              sys.exit('powerpc64le FreeBSD runtime test did not pass')
+          for entry in (report / 'SHA256SUMS.txt').read_text().splitlines():
+              assert entry in output, entry
+          assert 'architecture=powerpc64le' in output
+          assert 'freebsd=15.1-RELEASE' in output
+          assert 'Skia ABI, allocation and raster drawing: PASS' in output
+          assert 'HarfBuzz version and font shaping: PASS' in output
+          (report / 'runtime-test.txt').write_text('status=runtime-passed\narchitecture=powerpc64le\nfreebsd=15.1-RELEASE\n' + output)
           PY_EOF
-          grep -F 'FreeBSD 15.1 sysroot' native/ldd.txt
-          grep -F 'FreeBSD 15.1 sysroot' native/harfbuzz-ldd.txt
-          printf 'status=static-only\narchitecture=powerpc64le\nELF64 little-endian ELFv2, exports and build-time dependency checks passed.\nNo target runtime was executed.\n' > test-report/runtime-test.txt
-          echo '::warning::FreeBSD ppc64le runtime unavailable; this is not an execution test.'
 
       - name: Upload test results
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: freebsd-test-${{ matrix.arch }}
@@ -910,7 +1026,7 @@ jobs:
 
   package:
     needs: [prepare, build, runtime-test]
-    if: ${{ always() && needs.prepare.result == 'success' && needs.build.result == 'success' && (needs.runtime-test.result == 'success' || (inputs.version != 'v3.119.4' && needs.runtime-test.result == 'skipped')) }}
+    if: ${{ always() && needs.prepare.result == 'success' && needs.build.result == 'success' && (needs.runtime-test.result == 'success' || (needs.prepare.outputs.ports_rev == '' && needs.runtime-test.result == 'skipped')) }}
     runs-on: ubuntu-latest
     env:
       SKIASHARP_MAJOR: ${{ needs.prepare.outputs.major }}
@@ -985,14 +1101,14 @@ jobs:
           find output/native -maxdepth 3 -type f -print
 
       - name: Download FreeBSD post-build test reports
-        if: inputs.version == 'v3.119.4'
+        if: needs.prepare.outputs.ports_rev != ''
         uses: actions/download-artifact@v4
         with:
           pattern: freebsd-test-*
           path: _test_reports
 
       - name: Verify FreeBSD test reports match packaged binaries
-        if: inputs.version == 'v3.119.4'
+        if: needs.prepare.outputs.ports_rev != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1001,11 +1117,7 @@ jobs:
             root="output/native/freebsd/$arch"
             test -s "$report/runtime-test.txt"
             (cd "$root" && sha256sum -c "$GITHUB_WORKSPACE/$report/SHA256SUMS.txt")
-            if [[ "$arch" == ppc64le ]]; then
-              grep -Fx 'status=static-only' "$report/runtime-test.txt"
-            else
-              grep -Fx 'status=runtime-passed' "$report/runtime-test.txt"
-            fi
+            grep -Fx 'status=runtime-passed' "$report/runtime-test.txt"
             cp "$report/runtime-test.txt" "$root/runtime-test.txt"
           done
 
@@ -1085,7 +1197,7 @@ jobs:
           done
 
       - name: Pack and verify SkiaSharp.NativeAssets.FreeBSD
-        if: inputs.version == 'v3.119.4'
+        if: needs.prepare.outputs.ports_rev != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1109,8 +1221,8 @@ jobs:
           `pkg install expat fontconfig freetype2 jpeg-turbo png webp`
           On architectures without a package repository, install these from Ports.
           See each RID's ldd.txt and provenance.txt under build-info for the exact build.
-          All libraries are built with Clang in FreeBSD amd64. x64, arm64 and riscv64
-          are tested in separate target VMs. ppc64le has static checks only.
+          All libraries are built with Clang in FreeBSD amd64. All four architectures
+          are tested in separate target FreeBSD VMs. ppc64le uses cross-built runtime dependencies.
           See runtime-test.txt for the test status; ldd.txt records build-time static checks.
           Your .NET SDK/runtime must support the target RID. A custom RID graph may
           be required for freebsd-riscv64. HarfBuzzSharp is provided in a separate package.
@@ -1179,7 +1291,7 @@ jobs:
           PY_EOF
 
       - name: Pack and verify HarfBuzzSharp.NativeAssets.FreeBSD
-        if: inputs.version == 'v3.119.4'
+        if: needs.prepare.outputs.ports_rev != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1207,8 +1319,8 @@ jobs:
           Unofficial FreeBSD 15 HarfBuzzSharp native assets built using the upstream
           SkiaSharp GN HarfBuzzSharp target and the pinned HarfBuzz source revision.
           x64 is native; arm64, riscv64 and ppc64le are cross-compiled on amd64.
-          x64, arm64 and riscv64 are tested in separate target VMs. ppc64le has
-          static checks only. See runtime-test.txt for each RID.
+          All four architectures are tested in separate target FreeBSD VMs.
+          See runtime-test.txt for each RID.
           A matching managed HarfBuzzSharp package and a supported .NET RID are required.
           EOF
           python3 - "$work/FreeBSD.csproj" <<'PY_EOF'
@@ -1284,14 +1396,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Report unpublished FreeBSD packages
-        if: ${{ inputs.version == 'v3.119.4' && !inputs.allow_untested_ppc64le }}
-        shell: bash
-        run: |
-          echo "::warning::ppc64le runtime test unavailable; packages are uploaded as artifacts only. Enable allow_untested_ppc64le to publish explicitly."
-
       - name: Create GitHub Release
-        if: inputs.version != 'v3.119.4' || inputs.allow_untested_ppc64le
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
@@ -1307,7 +1412,6 @@ jobs:
             --generate-notes
 
       - name: Print release information
-        if: inputs.version != 'v3.119.4' || inputs.allow_untested_ppc64le
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
