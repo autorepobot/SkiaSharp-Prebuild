@@ -134,8 +134,8 @@ jobs:
             echo "ports_rev=$PORTS_REV" >> "$GITHUB_OUTPUT"
             MATRIX_JSON=$(jq -c '.include += [
               {"arch":"x64","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"amd64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/x64"},
-              {"arch":"arm64","variant":"freebsd","vm_arch":"aarch64","bsd_arch":"aarch64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/arm64"},
-              {"arch":"riscv64","variant":"freebsd","vm_arch":"riscv64","bsd_arch":"riscv64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/riscv64"},
+              {"arch":"arm64","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"aarch64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/arm64"},
+              {"arch":"riscv64","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"riscv64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/riscv64"},
               {"arch":"ppc64le","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"powerpc64le","libs":"libSkiaSharp","out_dir":"output/native/freebsd/ppc64le"}
             ]' <<< "$MATRIX_JSON")
           elif [[ "$MAJOR" == "3" ]]; then
@@ -239,7 +239,7 @@ jobs:
             /bin/bash /work/cmd.sh
 
       - name: Generate native FreeBSD Ports build script
-        if: matrix.variant == 'freebsd'
+        if: matrix.variant == 'freebsd' && matrix.arch == 'x64'
         shell: bash
         run: |
           cat > build-freebsd.sh <<'BSD_SCRIPT'
@@ -259,7 +259,21 @@ jobs:
           mkdir -p "$out"
           out=$(cd "$out" && pwd)
           work=$(mktemp -d /var/tmp/skiasharp-ports.XXXXXXXX)
-          trap 'rm -rf "$work"' EXIT
+          phase=setup
+          report_exit() {
+            status=$?
+            trap - EXIT
+            if [ "$status" -ne 0 ]; then
+              set +e
+              printf 'FreeBSD native build failed: arch=%s phase=%s status=%s work=%s\n' "$rid_arch" "$phase" "$status" "$work" >&2
+              df -h "$work" "$out" >&2
+              swapinfo -h >&2
+              dmesg | tail -n 80 >&2
+            fi
+            exit "$status"
+          }
+          trap report_exit EXIT
+          phase=ports-fetch
           git init -q "$work/ports"
           git -C "$work/ports" remote add origin https://github.com/freebsd/freebsd-ports.git
           git -C "$work/ports" fetch --depth=1 origin "$ports_rev"
@@ -275,12 +289,21 @@ jobs:
             echo 'Ports native source changed; review the new ABI before packaging.'
             exit 1
           }
-          portmake stage
+          phase=ports-stage
+          df -h "$work" "$out"
+          swapinfo -h
+          portmake stage || {
+            status=$?
+            printf 'Ports stage failed: arch=%s status=%s\n' "$rid_arch" "$status" >&2
+            exit "$status"
+          }
+          phase=collect
           stage=$(portmake -V STAGEDIR)
           prefix=$(portmake -V PREFIX)
           src=$(portmake -V WRKSRC)
           cp -L "$stage$prefix/lib/libSkiaSharp.so" "$out/libSkiaSharp.so"
           cp "$src/LICENSE" "$out/LICENSE"
+          phase=verify
           readelf -h "$out/libSkiaSharp.so" > "$out/elf.txt"
           cat "$out/elf.txt"
           grep -Eq 'Class:.*ELF64' "$out/elf.txt"
@@ -316,35 +339,78 @@ jobs:
           printf 'ports=%s\nskia=%s\nfreebsd=%s\narch=%s\n' \
             "$ports_rev" "$skia_commit" "$(freebsd-version -u)" "$expected_arch" > "$out/provenance.txt"
           chmod a+r "$out/"*
+          phase=complete
+          printf 'FreeBSD native build completed successfully: %s\n' "$rid_arch"
           BSD_SCRIPT
           chmod +x build-freebsd.sh
 
-      - name: Generate FreeBSD powerpc64le cross-build script
-        if: matrix.variant == 'freebsd' && matrix.arch == 'ppc64le'
+      - name: Generate FreeBSD cross-build script
+        if: matrix.variant == 'freebsd' && matrix.arch != 'x64'
         shell: bash
         run: |
           cat > build-freebsd-cross.sh <<'BSD_SCRIPT'
           set -eu
           export LC_ALL=C BATCH=yes
-          ports_rev=$1
-          skia_commit=$2
-          out=$3
+          rid_arch=$1
+          ports_rev=$2
+          skia_commit=$3
+          out=$4
+          case "$rid_arch" in
+            arm64)
+              target_arch=aarch64
+              release_path=arm64/aarch64
+              gn_cpu=arm64
+              meson_cpu=aarch64
+              elf_machine=183
+              target_flags=""
+              ;;
+            riscv64)
+              target_arch=riscv64
+              release_path=riscv/riscv64
+              gn_cpu=riscv64
+              meson_cpu=riscv64
+              elf_machine=243
+              target_flags="-march=rv64gc -mabi=lp64d"
+              ;;
+            ppc64le)
+              target_arch=powerpc64le
+              release_path=powerpc/powerpc64le
+              gn_cpu=ppc64
+              meson_cpu=ppc64
+              elf_machine=21
+              target_flags=""
+              ;;
+            *) echo "Unsupported cross target: $rid_arch" >&2; exit 1 ;;
+          esac
           [ "$(uname -s)" = FreeBSD ]
           [ "$(uname -p)" = amd64 ]
           case "$(freebsd-version -u)" in 15.*) ;; *) exit 1 ;; esac
           mkdir -p "$out"
           out=$(cd "$out" && pwd)
           work=$(mktemp -d /var/tmp/skia-cross.XXXXXXXX)
-          trap 'rm -rf "$work"' EXIT
+          phase=setup
+          report_exit() {
+            status=$?
+            trap - EXIT
+            if [ "$status" -ne 0 ]; then
+              set +e
+              printf 'FreeBSD cross-build failed: arch=%s phase=%s status=%s work=%s\n' "$rid_arch" "$phase" "$status" "$work" >&2
+              df -h "$work" "$out" >&2
+              swapinfo -h >&2
+              dmesg | tail -n 80 >&2
+            fi
+            exit "$status"
+          }
+          trap report_exit EXIT
           sysroot="$work/sysroot"
           mkdir -p "$sysroot" "$work/bin"
-          release_url=https://download.freebsd.org/releases/powerpc/powerpc64le/15.1-RELEASE
+          release_url=https://download.freebsd.org/releases/$release_path/15.1-RELEASE
           fetch -o "$work/MANIFEST" "$release_url/MANIFEST"
           fetch -o "$work/base.txz" "$release_url/base.txz"
           checksum=$(awk '$1 == "base.txz" {print $2}' "$work/MANIFEST")
           [ "${#checksum}" = 64 ]
           [ "$(sha256 -q "$work/base.txz")" = "$checksum" ]
-          tar -xf "$work/base.txz" -C "$sysroot"
+          tar --no-fflags -xf "$work/base.txz" -C "$sysroot"
           rm "$work/base.txz"
           python3 - "$sysroot" <<'PY_EOF'
           import os, pathlib, sys
@@ -378,23 +444,40 @@ jobs:
           freetype=$(portmake print/freetype2 -V WRKSRC)
           fontconfig=$(portmake x11-fonts/fontconfig -V WRKSRC)
           skia=$(portmake graphics/libskiasharp -V WRKSRC)
-          triple=powerpc64le-unknown-freebsd15.1
+          triple=$target_arch-unknown-freebsd15.1
           cat > "$work/bin/target-clang" <<EOF
           #!/bin/sh
-          exec /usr/bin/clang --target=$triple --sysroot=$sysroot "\$@"
+          exec /usr/bin/clang --target=$triple --sysroot=$sysroot $target_flags "\$@"
           EOF
           cat > "$work/bin/target-clang++" <<EOF
           #!/bin/sh
-          exec /usr/bin/clang++ --target=$triple --sysroot=$sysroot "\$@"
+          exec /usr/bin/clang++ --target=$triple --sysroot=$sysroot $target_flags "\$@"
           EOF
           chmod +x "$work/bin/target-clang" "$work/bin/target-clang++"
+          phase=compiler-check
+          printf 'int main(void) { return 0; }\n' > "$work/probe.c"
+          "$work/bin/target-clang" "$work/probe.c" -o "$work/probe"
+          python3 - "$work/probe" "$elf_machine" <<'PY_EOF'
+          import struct, sys
+          with open(sys.argv[1], 'rb') as f:
+              header = f.read(64)
+          machine = int(sys.argv[2])
+          assert header[:6] == b'\x7fELF\x02\x01'
+          assert struct.unpack_from('<H', header, 18)[0] == machine
+          flags = struct.unpack_from('<I', header, 48)[0]
+          if machine == 21:
+              assert flags & 3 == 2
+          if machine == 243:
+              assert flags & 6 == 4
+          PY_EOF
+          readelf -h "$work/probe"
           export PKG_CONFIG_SYSROOT_DIR="$sysroot"
           export PKG_CONFIG_LIBDIR="$sysroot/usr/local/libdata/pkgconfig:$sysroot/usr/local/lib/pkgconfig:$sysroot/usr/libdata/pkgconfig"
           unset PKG_CONFIG_PATH
           cat > "$work/toolchain.cmake" <<EOF
           set(CMAKE_SYSTEM_NAME FreeBSD)
           set(CMAKE_SYSTEM_VERSION 15.1)
-          set(CMAKE_SYSTEM_PROCESSOR powerpc64le)
+          set(CMAKE_SYSTEM_PROCESSOR $target_arch)
           set(CMAKE_C_COMPILER $work/bin/target-clang)
           set(CMAKE_CXX_COMPILER $work/bin/target-clang++)
           set(CMAKE_SYSROOT $sysroot)
@@ -418,6 +501,7 @@ jobs:
             cmake --build "$work/build-$name" --parallel 4
             DESTDIR="$sysroot" cmake --install "$work/build-$name"
           }
+          phase=dependencies
           cmake_dep expat "$expat" -DEXPAT_BUILD_TOOLS=OFF -DEXPAT_BUILD_TESTS=OFF -DEXPAT_BUILD_EXAMPLES=OFF -DEXPAT_BUILD_DOCS=OFF -DEXPAT_SHARED_LIBS=ON
           cmake_dep png "$png" -DPNG_TESTS=OFF -DPNG_TOOLS=OFF -DPNG_SHARED=ON -DPNG_STATIC=OFF -DPNG_HARDWARE_OPTIMIZATIONS=OFF
           cmake_dep jpeg "$jpeg" -DENABLE_SHARED=ON -DENABLE_STATIC=OFF -DWITH_JPEG8=ON -DWITH_TURBOJPEG=OFF -DWITH_SIMD=OFF
@@ -436,8 +520,8 @@ jobs:
           needs_exe_wrapper = true
           [host_machine]
           system = 'freebsd'
-          cpu_family = 'ppc64'
-          cpu = 'powerpc64le'
+          cpu_family = '$meson_cpu'
+          cpu = '$target_arch'
           endian = 'little'
           EOF
           unset PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_LIBDIR
@@ -449,11 +533,12 @@ jobs:
           meson compile -C "$work/build-fontconfig" -j 4
           DESTDIR="$sysroot" meson install -C "$work/build-fontconfig" --no-rebuild
           unset PKG_CONFIG_SYSROOT_DIR PKG_CONFIG_LIBDIR
+          phase=gn
           cd "$skia"
           gn gen out-cross --args="
             is_official_build=true
             target_os=\"linux\"
-            target_cpu=\"ppc64\"
+            target_cpu=\"$gn_cpu\"
             cc=\"clang\"
             cxx=\"clang++\"
             ar=\"/usr/bin/llvm-ar\"
@@ -485,21 +570,36 @@ jobs:
             extra_ldflags=[\"-L$sysroot/usr/local/lib\",\"-Wl,-rpath-link,$sysroot/usr/local/lib\",\"-Wl,--version-script=$work/ports/graphics/libskiasharp/files/libskiasharp.map\"]
             linux_soname_version=\"119.0.0\"
           "
-          ninja -C out-cross -j 4 SkiaSharp
+          phase=ninja
+          df -h "$work" "$out"
+          swapinfo -h
+          ninja -C out-cross -j 2 SkiaSharp || {
+            status=$?
+            printf 'Ninja failed with exit code %s\n' "$status" >&2
+            exit "$status"
+          }
+          phase=collect
+          ls -l out-cross/libSkiaSharp.so*
           cp -L out-cross/libSkiaSharp.so.119.0.0 "$out/libSkiaSharp.so"
           cp LICENSE "$out/LICENSE"
+          phase=verify
           readelf -h "$out/libSkiaSharp.so" > "$out/elf.txt"
           cat "$out/elf.txt"
           grep -Eq 'Class:.*ELF64' "$out/elf.txt"
           grep -Eq 'Data:.*little endian' "$out/elf.txt"
-          grep -Ei 'Machine:.*PowerPC[[:space:]]*64' "$out/elf.txt"
+          case "$rid_arch" in
+            arm64) grep -Ei 'Machine:.*AArch64' "$out/elf.txt" ;;
+            riscv64) grep -Ei 'Machine:.*RISC-V' "$out/elf.txt" ;;
+            ppc64le) grep -Ei 'Machine:.*PowerPC[[:space:]]*64' "$out/elf.txt" ;;
+          esac
           readelf -Ws "$out/libSkiaSharp.so" > "$work/symbols"
           for sym in sk_version_get_milestone sk_version_get_increment sk_bitmap_new sk_paint_new; do
             grep -E "[[:space:]]$sym(@[^[:space:]]*)?$" "$work/symbols" | grep -Ev '[[:space:]]UND[[:space:]]' >/dev/null
           done
-          python3 - "$sysroot" "$out/libSkiaSharp.so" > "$out/ldd.txt" <<'PY_EOF'
+          python3 - "$sysroot" "$out/libSkiaSharp.so" "$elf_machine" > "$out/ldd.txt" <<'PY_EOF'
           import pathlib, re, struct, subprocess, sys
-          root, library = map(pathlib.Path, sys.argv[1:])
+          root, library = map(pathlib.Path, sys.argv[1:3])
+          machine = int(sys.argv[3])
           dirs = [root / p for p in ('usr/local/lib', 'lib', 'usr/lib')]
           seen = set()
           def check(path):
@@ -510,8 +610,12 @@ jobs:
               with path.open('rb') as f:
                   header = f.read(64)
               assert header[:6] == b'\x7fELF\x02\x01', path
-              assert struct.unpack_from('<H', header, 18)[0] == 21, path
-              assert struct.unpack_from('<I', header, 48)[0] & 3 == 2, path
+              assert struct.unpack_from('<H', header, 18)[0] == machine, path
+              flags = struct.unpack_from('<I', header, 48)[0]
+              if machine == 21:
+                  assert flags & 3 == 2, path
+              if machine == 243:
+                  assert flags & 6 == 4, path
               version = subprocess.check_output(['readelf', '-V', str(path)], text=True)
               assert 'GLIBC_' not in version, path
               dynamic = subprocess.check_output(['readelf', '-d', str(path)], text=True)
@@ -531,9 +635,11 @@ jobs:
           assert any(p.name == 'libc.so.7' for p in seen), 'FreeBSD libc not found in dependency closure'
           PY_EOF
           cat "$out/ldd.txt"
-          printf 'ports=%s\nskia=%s\nfreebsd=15.1-RELEASE\narch=powerpc64le\nbuild=cross\n' \
-            "$ports_rev" "$skia_commit" > "$out/provenance.txt"
+          printf 'ports=%s\nskia=%s\nfreebsd=15.1-RELEASE\narch=%s\nbuild=cross\n' \
+            "$ports_rev" "$skia_commit" "$target_arch" > "$out/provenance.txt"
           chmod a+r "$out/"*
+          phase=complete
+          printf 'FreeBSD %s cross-build completed successfully\n' "$rid_arch"
           BSD_SCRIPT
 
       - name: Build FreeBSD 15.1 native or cross
@@ -554,12 +660,12 @@ jobs:
           envs: BSD_RID_ARCH BSD_EXPECTED_ARCH BSD_PORTS_REV BSD_OUT_DIR FREEBSD_SKIA_COMMIT
           prepare: |
             pkg install -y git
-            if [ "${{ matrix.arch }}" = ppc64le ]; then
+            if [ "${{ matrix.arch }}" != x64 ]; then
               pkg install -y gn ninja cmake meson pkgconf gperf python3 binutils
             fi
           run: |
-            if [ "$BSD_RID_ARCH" = ppc64le ]; then
-              sh build-freebsd-cross.sh "$BSD_PORTS_REV" "$FREEBSD_SKIA_COMMIT" "$BSD_OUT_DIR"
+            if [ "$BSD_RID_ARCH" != x64 ]; then
+              sh build-freebsd-cross.sh "$BSD_RID_ARCH" "$BSD_PORTS_REV" "$FREEBSD_SKIA_COMMIT" "$BSD_OUT_DIR"
             else
               sh build-freebsd.sh "$BSD_RID_ARCH" "$BSD_EXPECTED_ARCH" \
                 "$BSD_PORTS_REV" "$FREEBSD_SKIA_COMMIT" "$BSD_OUT_DIR"
@@ -787,8 +893,8 @@ jobs:
           `pkg install expat fontconfig freetype2 jpeg-turbo png webp`
           On architectures without a package repository, install these from Ports.
           See each RID's ldd.txt and provenance.txt under build-info for the exact build.
-          PowerPC64 little-endian is cross-compiled in FreeBSD amd64; its ldd.txt is
-          a static sysroot dependency check, not a target runtime test.
+          arm64, riscv64 and ppc64le are cross-compiled in FreeBSD amd64; their ldd.txt
+          files are static sysroot dependency checks, not target runtime tests.
           Your .NET SDK/runtime must support the target RID. A custom RID graph may
           be required for freebsd-riscv64. This package does not include HarfBuzzSharp.
           EOF
