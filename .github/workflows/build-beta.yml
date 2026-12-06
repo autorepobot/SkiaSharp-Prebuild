@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  PATCH_REPO: autorepobot/SkiaSharp-ppc64le
+  PATCH_REPO: ${{ github.repository }}
   PATCH_REF: main
   GLIBC_MAX_VERSION: "2.38"
 
