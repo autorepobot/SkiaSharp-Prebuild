@@ -1,4 +1,4 @@
-name: Build SkiaSharp ppc64le Release
+name: Build SkiaSharp Linux and FreeBSD Release
 
 on:
   workflow_dispatch:
@@ -20,24 +20,26 @@ env:
   PATCH_REPO: autorepobot/SkiaSharp-ppc64le
   PATCH_REF: main
   GLIBC_MAX_VERSION: "2.38"
+  FREEBSD_PORTS_REPO: https://github.com/freebsd/freebsd-ports.git
+  FREEBSD_SKIA_COMMIT: 7dbfc07dd33181f84e0958afb7ee805c6c769f0b
 
 jobs:
-  # ===========================================================================
-  # 步骤 1：准备阶段 - 校验版本并动态生成对应主版本的构建 Matrix
-  # ===========================================================================
   prepare:
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.set-matrix.outputs.matrix }}
       major: ${{ steps.set-matrix.outputs.major }}
+      ports_rev: ${{ steps.set-matrix.outputs.ports_rev }}
     steps:
       - name: Validate version & Generate Matrix JSON
         id: set-matrix
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         shell: bash
         run: |
           set -euo pipefail
 
-          VERSION="${{ inputs.version }}"
+          VERSION="$INPUT_VERSION"
 
           if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
             echo "Invalid version/tag: $VERSION"
@@ -46,7 +48,6 @@ jobs:
 
           if [[ "$VERSION" =~ ^v4\. ]]; then
             MAJOR="4"
-            # v4 完整矩阵生成
             MATRIX_JSON=$(cat <<'EOF'
           {
             "include": [
@@ -86,7 +87,6 @@ jobs:
           )
           elif [[ "$VERSION" =~ ^v3\. ]]; then
             MAJOR="3"
-            # v3 完整矩阵生成
             MATRIX_JSON=$(cat <<'EOF'
           {
             "include": [
@@ -128,21 +128,34 @@ jobs:
             exit 1
           fi
 
+          if [[ "$VERSION" == "v3.119.4" ]]; then
+            PORTS_REV=$(git ls-remote "$FREEBSD_PORTS_REPO" refs/heads/main | cut -f1)
+            [[ "$PORTS_REV" =~ ^[0-9a-f]{40}$ ]]
+            echo "ports_rev=$PORTS_REV" >> "$GITHUB_OUTPUT"
+            MATRIX_JSON=$(jq -c '.include += [
+              {"arch":"x64","variant":"freebsd","vm_arch":"x86_64","bsd_arch":"amd64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/x64"},
+              {"arch":"arm64","variant":"freebsd","vm_arch":"aarch64","bsd_arch":"aarch64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/arm64"},
+              {"arch":"riscv64","variant":"freebsd","vm_arch":"riscv64","bsd_arch":"riscv64","libs":"libSkiaSharp","out_dir":"output/native/freebsd/riscv64"},
+              {"arch":"ppc64le","variant":"freebsd","bsd_arch":"powerpc64le","libs":"libSkiaSharp","out_dir":"output/native/freebsd/ppc64le"}
+            ]' <<< "$MATRIX_JSON")
+          elif [[ "$MAJOR" == "3" ]]; then
+            echo "::warning::FreeBSD is only enabled for v3.119.4; Linux builds are unchanged."
+          fi
+
           echo "matrix=$(echo "${MATRIX_JSON}" | jq -c .)" >> "$GITHUB_OUTPUT"
           echo "major=${MAJOR}" >> "$GITHUB_OUTPUT"
 
-  # ===========================================================================
-  # 步骤 2：并行执行构建 Job (Matrix 由 prepare 动态传入)
-  # ===========================================================================
   build:
     needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Checkout SkiaSharp source tag
+        if: matrix.variant != 'freebsd'
         uses: actions/checkout@v4
         with:
           repository: mono/SkiaSharp
@@ -151,6 +164,7 @@ jobs:
           fetch-depth: 1
 
       - name: Download ppc64le patches
+        if: matrix.variant != 'freebsd'
         shell: bash
         run: |
           set -euo pipefail
@@ -170,6 +184,7 @@ jobs:
           fi
 
       - name: Apply patches
+        if: matrix.variant != 'freebsd'
         shell: bash
         run: |
           set -euo pipefail
@@ -183,6 +198,7 @@ jobs:
           fi
 
       - name: Build Target (${{ matrix.arch }} - ${{ matrix.variant }})
+        if: matrix.variant != 'freebsd'
         shell: bash
         run: |
           set -euo pipefail
@@ -222,6 +238,145 @@ jobs:
             "${IMAGE_TAG}" \
             /bin/bash /work/cmd.sh
 
+      - name: Generate native FreeBSD Ports build script
+        if: matrix.variant == 'freebsd'
+        shell: bash
+        run: |
+          cat > build-freebsd.sh <<'BSD_SCRIPT'
+          #!/bin/sh
+          set -eu
+          export LC_ALL=C
+          export BATCH=yes
+          rid_arch=$1
+          expected_arch=$2
+          ports_rev=$3
+          skia_commit=$4
+          out=$5
+          [ "$(uname -s)" = FreeBSD ]
+          [ "$(uname -p)" = "$expected_arch" ]
+          case "$(freebsd-version -u)" in 15.*) ;; *) exit 1 ;; esac
+          [ "$(id -u)" = 0 ] || { echo 'Run as root on the disposable build host'; exit 1; }
+          mkdir -p "$out"
+          out=$(cd "$out" && pwd)
+          work=$(mktemp -d /var/tmp/skiasharp-ports.XXXXXXXX)
+          trap 'rm -rf "$work"' EXIT
+          git init -q "$work/ports"
+          git -C "$work/ports" remote add origin https://github.com/freebsd/freebsd-ports.git
+          git -C "$work/ports" fetch --depth=1 origin "$ports_rev"
+          git -C "$work/ports" checkout --detach FETCH_HEAD
+          [ "$(git -C "$work/ports" rev-parse HEAD)" = "$ports_rev" ]
+          port="$work/ports/graphics/libskiasharp"
+          portmake() {
+            make -C "$port" PORTSDIR="$work/ports" BATCH=yes \
+              USE_PACKAGE_DEPENDS=yes MAKE_JOBS_NUMBER=2 "$@"
+          }
+          [ "$(portmake -V DISTVERSION)" = 119 ]
+          [ "$(portmake -V GH_TAGNAME)" = "$skia_commit" ] || {
+            echo 'Ports native source changed; review the new ABI before packaging.'
+            exit 1
+          }
+          portmake stage
+          stage=$(portmake -V STAGEDIR)
+          prefix=$(portmake -V PREFIX)
+          src=$(portmake -V WRKSRC)
+          cp -L "$stage$prefix/lib/libSkiaSharp.so" "$out/libSkiaSharp.so"
+          cp "$src/LICENSE" "$out/LICENSE"
+          readelf -h "$out/libSkiaSharp.so" > "$out/elf.txt"
+          cat "$out/elf.txt"
+          grep -Eq 'Class:.*ELF64' "$out/elf.txt"
+          grep -Eq 'Data:.*little endian' "$out/elf.txt"
+          case "$rid_arch" in
+            x64) grep -Ei 'Machine:.*(X86-64|AMD64|x86_64)' "$out/elf.txt" ;;
+            arm64) grep -Ei 'Machine:.*AArch64' "$out/elf.txt" ;;
+            riscv64) grep -Ei 'Machine:.*RISC-V' "$out/elf.txt" ;;
+            ppc64le) grep -Ei 'Machine:.*PowerPC64' "$out/elf.txt" ;;
+            *) exit 1 ;;
+          esac
+          ldd "$out/libSkiaSharp.so" > "$out/ldd.txt"
+          cat "$out/ldd.txt"
+          if grep -Ei 'not found|libc\.so\.6|GLIBC_' "$out/ldd.txt"; then exit 1; fi
+          cat > "$work/smoke.c" <<'C_EOF'
+          #include <dlfcn.h>
+          #include <stdio.h>
+          int main(int argc, char **argv) {
+            if (argc != 2) return 1;
+            void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+            if (!h) { fprintf(stderr, "%s\n", dlerror()); return 2; }
+            int (*milestone)(void) = (int (*)(void))dlsym(h, "sk_version_get_milestone");
+            int (*increment)(void) = (int (*)(void))dlsym(h, "sk_version_get_increment");
+            if (!milestone || !increment || milestone() != 119 || increment() != 0) return 3;
+            if (!dlsym(h, "sk_bitmap_new") || !dlsym(h, "sk_paint_new")) return 4;
+            printf("Skia native ABI: %d.%d\n", milestone(), increment());
+            dlclose(h);
+            return 0;
+          }
+          C_EOF
+          cc -O2 "$work/smoke.c" -o "$work/smoke"
+          "$work/smoke" "$out/libSkiaSharp.so"
+          printf 'ports=%s\nskia=%s\nfreebsd=%s\narch=%s\n' \
+            "$ports_rev" "$skia_commit" "$(freebsd-version -u)" "$expected_arch" > "$out/provenance.txt"
+          chmod a+r "$out/"*
+          BSD_SCRIPT
+          chmod +x build-freebsd.sh
+
+      - name: Build FreeBSD 15.1 x64, arm64 or riscv64
+        if: matrix.variant == 'freebsd' && matrix.arch != 'ppc64le'
+        uses: vmactions/freebsd-vm@v1
+        env:
+          BSD_RID_ARCH: ${{ matrix.arch }}
+          BSD_EXPECTED_ARCH: ${{ matrix.bsd_arch }}
+          BSD_PORTS_REV: ${{ needs.prepare.outputs.ports_rev }}
+          BSD_OUT_DIR: ${{ matrix.out_dir }}
+        with:
+          release: '15.1'
+          arch: ${{ matrix.vm_arch }}
+          mem: 6144
+          cpu: 4
+          sync: rsync
+          copyback: true
+          envs: BSD_RID_ARCH BSD_EXPECTED_ARCH BSD_PORTS_REV BSD_OUT_DIR FREEBSD_SKIA_COMMIT
+          prepare: |
+            pkg install -y git
+          run: |
+            sh build-freebsd.sh "$BSD_RID_ARCH" "$BSD_EXPECTED_ARCH" \
+              "$BSD_PORTS_REV" "$FREEBSD_SKIA_COMMIT" "$BSD_OUT_DIR"
+
+      - name: Build FreeBSD 15 powerpc64le over SSH
+        if: matrix.variant == 'freebsd' && matrix.arch == 'ppc64le'
+        shell: bash
+        env:
+          BSD_SSH_HOST: ${{ secrets.FREEBSD_PPC64LE_SSH_HOST }}
+          BSD_SSH_KEY: ${{ secrets.FREEBSD_PPC64LE_SSH_KEY }}
+          BSD_SSH_KNOWN_HOSTS: ${{ secrets.FREEBSD_PPC64LE_SSH_KNOWN_HOSTS }}
+          BSD_PORTS_REV: ${{ needs.prepare.outputs.ports_rev }}
+        run: |
+          set -euo pipefail
+          : "${BSD_SSH_HOST:?Set FREEBSD_PPC64LE_SSH_HOST (user@host)}"
+          : "${BSD_SSH_KEY:?Set FREEBSD_PPC64LE_SSH_KEY}"
+          : "${BSD_SSH_KNOWN_HOSTS:?Set FREEBSD_PPC64LE_SSH_KNOWN_HOSTS}"
+          [[ "$BSD_SSH_HOST" =~ ^[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+$ ]]
+          umask 077
+          auth=$(mktemp -d)
+          remote_dir=''
+          printf '%s\n' "$BSD_SSH_KEY" > "$auth/key"
+          printf '%s\n' "$BSD_SSH_KNOWN_HOSTS" > "$auth/known_hosts"
+          opts=(-i "$auth/key" -o IdentitiesOnly=yes -o BatchMode=yes
+                -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$auth/known_hosts")
+          cleanup() {
+            if [[ -n "$remote_dir" ]]; then
+              ssh "${opts[@]}" "$BSD_SSH_HOST" "rm -rf '$remote_dir'" || true
+            fi
+            rm -rf "$auth"
+          }
+          trap cleanup EXIT
+          remote_dir=$(ssh "${opts[@]}" "$BSD_SSH_HOST" 'mktemp -d /var/tmp/skia-ci.XXXXXXXX')
+          [[ "$remote_dir" =~ ^/var/tmp/skia-ci\.[A-Za-z0-9]+$ ]]
+          scp "${opts[@]}" build-freebsd.sh "$BSD_SSH_HOST:$remote_dir/build.sh"
+          ssh "${opts[@]}" "$BSD_SSH_HOST" "sh '$remote_dir/build.sh' ppc64le powerpc64le '$BSD_PORTS_REV' '$FREEBSD_SKIA_COMMIT' '$remote_dir/out'"
+          mkdir -p output/native/freebsd/ppc64le
+          scp "${opts[@]}" -r "$BSD_SSH_HOST:$remote_dir/out/." output/native/freebsd/ppc64le/
+          chmod -R a+rX output/native/freebsd/ppc64le
+
       - name: Verify Target Binaries
         shell: bash
         run: |
@@ -241,7 +396,7 @@ jobs:
           done
 
       - name: Check ELF architecture (ppc64le only)
-        if: matrix.arch == 'ppc64le'
+        if: matrix.arch == 'ppc64le' && matrix.variant != 'freebsd'
         shell: bash
         run: |
           set -euo pipefail
@@ -261,10 +416,6 @@ jobs:
         shell: bash
         run: sudo chown -R "$(id -u):$(id -g)" .
 
-      # --------------------------------------------------------------------
-      # 新增：把本矩阵项产出的 .so 上传为独立 artifact，供 package job 汇总
-      # artifact 名称按 out_dir 编码（把 "/" 换成 "-"），保证每个矩阵项唯一
-      # --------------------------------------------------------------------
       - name: Upload native output
         uses: actions/upload-artifact@v4
         with:
@@ -273,9 +424,6 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
-  # ===========================================================================
-  # 步骤 3：汇总所有矩阵产物，打包 nupkg，校验，发布 Release
-  # ===========================================================================
   package:
     needs: [prepare, build]
     runs-on: ubuntu-latest
@@ -320,9 +468,6 @@ jobs:
             git -C externals/skia apply --verbose "$GITHUB_WORKSPACE/skia-v3.diff"
           fi
 
-      # --------------------------------------------------------------------
-      # 下载 build job 产出的所有矩阵 artifact，还原回各自的 out_dir
-      # --------------------------------------------------------------------
       - name: Download all native artifacts
         uses: actions/download-artifact@v4
         with:
@@ -396,7 +541,6 @@ jobs:
             "linux-musl-x64" "linux-musl-arm" "linux-musl-arm64" "linux-musl-riscv64" "linux-musl-loongarch64"
             "linux-ppc64le"
           )
-          # bionic 只存在于 SkiaSharp.NativeAssets.Linux / HarfBuzzSharp.NativeAssets.Linux，NoDependencies 没有
           REQUIRED_RIDS_BIONIC=("linux-bionic-x64" "linux-bionic-arm64")
 
           for PKG in "${PACKAGES[@]}"; do
@@ -412,7 +556,7 @@ jobs:
             unzip -l "$PKG" | grep 'runtimes/' || true
 
             for RID in "${REQUIRED_RIDS_COMMON[@]}"; do
-              if ! unzip -l "$PKG" | grep -q "runtimes/${RID}/native/"; then
+              if ! unzip -l "$PKG" | grep "runtimes/${RID}/native/" >/dev/null; then
                 echo "ERROR: $PKG does not contain runtimes/${RID}/native/"
                 exit 1
               fi
@@ -420,7 +564,7 @@ jobs:
 
             if [[ "$PKG" != *NoDependencies* ]]; then
               for RID in "${REQUIRED_RIDS_BIONIC[@]}"; do
-                if ! unzip -l "$PKG" | grep -q "runtimes/${RID}/native/"; then
+                if ! unzip -l "$PKG" | grep "runtimes/${RID}/native/" >/dev/null; then
                   echo "ERROR: $PKG does not contain runtimes/${RID}/native/"
                   exit 1
                 fi
@@ -429,6 +573,93 @@ jobs:
 
             echo "OK: $PKG 包含官方完整 RID 集合 + linux-ppc64le"
           done
+
+      - name: Pack and verify SkiaSharp.NativeAssets.FreeBSD
+        if: inputs.version == 'v3.119.4'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$GITHUB_WORKSPACE/output/native/freebsd"
+          release="$GITHUB_WORKSPACE/output/ppc64le-release"
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          for arch in x64 arm64 riscv64 ppc64le; do
+            test -s "$root/$arch/libSkiaSharp.so"
+            grep -Fx "ports=${{ needs.prepare.outputs.ports_rev }}" "$root/$arch/provenance.txt"
+            grep -Fx "skia=$FREEBSD_SKIA_COMMIT" "$root/$arch/provenance.txt"
+            cmp "$root/x64/LICENSE" "$root/$arch/LICENSE"
+          done
+          cp "$root/x64/LICENSE" "$work/LICENSE"
+          cat > "$work/README.md" <<'EOF'
+          # SkiaSharp.NativeAssets.FreeBSD
+
+          Unofficial FreeBSD 15 native assets for SkiaSharp 3.119.4.
+          Built from FreeBSD Ports graphics/libskiasharp (m119), with system libraries.
+          Install the native runtime dependencies (not a NoDependencies package):
+          `pkg install expat fontconfig freetype2 jpeg-turbo png webp`
+          On architectures without a package repository, install these from Ports.
+          See each RID's ldd.txt and provenance.txt under build-info for the exact build.
+          Your .NET SDK/runtime must support the target RID. A custom RID graph may
+          be required for freebsd-riscv64. This package does not include HarfBuzzSharp.
+          EOF
+          cat > "$work/FreeBSD.csproj" <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net8.0</TargetFramework>
+              <PackageId>SkiaSharp.NativeAssets.FreeBSD</PackageId>
+              <Authors>Community FreeBSD build</Authors>
+              <Description>Unofficial native SkiaSharp assets for FreeBSD 15.</Description>
+              <PackageProjectUrl>https://github.com/mono/SkiaSharp</PackageProjectUrl>
+              <PackageLicenseFile>LICENSE</PackageLicenseFile>
+              <PackageReadmeFile>README.md</PackageReadmeFile>
+              <IncludeBuildOutput>false</IncludeBuildOutput>
+              <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+              <EnableDefaultItems>false</EnableDefaultItems>
+            </PropertyGroup>
+            <ItemGroup>
+              <None Include="$(NativeRoot)/x64/libSkiaSharp.so" Pack="true" PackagePath="runtimes/freebsd-x64/native/" />
+              <None Include="$(NativeRoot)/arm64/libSkiaSharp.so" Pack="true" PackagePath="runtimes/freebsd-arm64/native/" />
+              <None Include="$(NativeRoot)/riscv64/libSkiaSharp.so" Pack="true" PackagePath="runtimes/freebsd-riscv64/native/" />
+              <None Include="$(NativeRoot)/ppc64le/libSkiaSharp.so" Pack="true" PackagePath="runtimes/freebsd-ppc64le/native/" />
+              <None Include="$(NativeRoot)/x64/elf.txt" Pack="true" PackagePath="build-info/freebsd-x64/elf.txt" />
+              <None Include="$(NativeRoot)/x64/ldd.txt" Pack="true" PackagePath="build-info/freebsd-x64/ldd.txt" />
+              <None Include="$(NativeRoot)/x64/provenance.txt" Pack="true" PackagePath="build-info/freebsd-x64/provenance.txt" />
+              <None Include="$(NativeRoot)/arm64/elf.txt" Pack="true" PackagePath="build-info/freebsd-arm64/elf.txt" />
+              <None Include="$(NativeRoot)/arm64/ldd.txt" Pack="true" PackagePath="build-info/freebsd-arm64/ldd.txt" />
+              <None Include="$(NativeRoot)/arm64/provenance.txt" Pack="true" PackagePath="build-info/freebsd-arm64/provenance.txt" />
+              <None Include="$(NativeRoot)/riscv64/elf.txt" Pack="true" PackagePath="build-info/freebsd-riscv64/elf.txt" />
+              <None Include="$(NativeRoot)/riscv64/ldd.txt" Pack="true" PackagePath="build-info/freebsd-riscv64/ldd.txt" />
+              <None Include="$(NativeRoot)/riscv64/provenance.txt" Pack="true" PackagePath="build-info/freebsd-riscv64/provenance.txt" />
+              <None Include="$(NativeRoot)/ppc64le/elf.txt" Pack="true" PackagePath="build-info/freebsd-ppc64le/elf.txt" />
+              <None Include="$(NativeRoot)/ppc64le/ldd.txt" Pack="true" PackagePath="build-info/freebsd-ppc64le/ldd.txt" />
+              <None Include="$(NativeRoot)/ppc64le/provenance.txt" Pack="true" PackagePath="build-info/freebsd-ppc64le/provenance.txt" />
+              <None Include="LICENSE;README.md" Pack="true" PackagePath="/" />
+            </ItemGroup>
+          </Project>
+          EOF
+          cd "$work"
+          dotnet pack FreeBSD.csproj -c Release -o "$release" \
+            -p:NativeRoot="$root" -p:PackageVersion="$PACKAGE_VERSION"
+          pkg="$release/SkiaSharp.NativeAssets.FreeBSD.$PACKAGE_VERSION.nupkg"
+          test -s "$pkg"
+          python3 - "$pkg" "$root" <<'PY_EOF'
+          import sys, zipfile, pathlib, hashlib
+          from xml.etree import ElementTree as ET
+          pkg, root = sys.argv[1], pathlib.Path(sys.argv[2])
+          with zipfile.ZipFile(pkg) as z:
+              assert z.testzip() is None
+              expected = {f'runtimes/freebsd-{a}/native/libSkiaSharp.so': a for a in ('x64','arm64','riscv64','ppc64le')}
+              assert set(n for n in z.namelist() if n.startswith('runtimes/') and not n.endswith('/')) == set(expected)
+              for name, arch in expected.items():
+                  assert hashlib.sha256(z.read(name)).digest() == hashlib.sha256((root / arch / 'libSkiaSharp.so').read_bytes()).digest()
+                  for f in ('elf.txt','ldd.txt','provenance.txt'):
+                      assert f'build-info/freebsd-{arch}/{f}' in z.namelist()
+              nuspec = ET.fromstring(z.read(next(n for n in z.namelist() if n.endswith('.nuspec'))))
+              assert nuspec.find('.//{*}id').text == 'SkiaSharp.NativeAssets.FreeBSD'
+              assert nuspec.find('.//{*}version').text == '3.119.4'
+              assert 'LICENSE' in z.namelist() and 'README.md' in z.namelist()
+          print('Verified FreeBSD nupkg: all four native RIDs and matching artifacts')
+          PY_EOF
 
       - name: Generate SHA256 checksums
         shell: bash
